@@ -4,7 +4,7 @@
 
 - 作者：烧饼块
 - 项目地址：https://github.com/ShaoBingkuai/jiyuclasskit
-- 版本：1.0
+- 极域2019豪华版v6实测可用
 
 > 说明：本开源版只包含「主机扫描 + 课堂指令下发」，不包含任何受控端、Hook、聊天或监控功能。
 
