@@ -610,6 +610,8 @@ class App(ctk.CTk):
                 elif kind == "scan_end":
                     self._scanning = False
                     self.btn_scan.configure(state="normal")
+                    # 扫描结束按当前在线受控端快照补齐/刷新受控列，避免清空重扫后显示“未部署”
+                    self._sync_online_agents()
                 elif kind == "share":
                     self.share_label.configure(text=payload)
                 elif kind == "cb":
@@ -700,23 +702,105 @@ class App(ctk.CTk):
                                         values=values, tags=tags)
         return self.tree.insert("", "end", values=values, tags=tags)
 
+    def _agent_state_for(self, ip):
+        """查询在线受控端快照（没有则返回 None）"""
+        try:
+            agents = self.cb.agents() if self.cb else []
+        except Exception:
+            agents = []
+        for a in agents:
+            if a.get("ip") == ip:
+                return a
+        return None
+
+    def _apply_online_row(self, item, ip, agent):
+        """按在线受控端快照刷新一行的受控列、标签、类型（已注入=蓝/未注入=琥珀）"""
+        is_local = ip in self._local_ips
+        injected = bool(agent.get("hook_ok")) if agent else False
+        if is_local:
+            tag = ("local",)
+        else:
+            tag = ("buddy",) if injected else ("buddyidle",)
+        self.tree.set(item, "kind", "本机" if is_local else "受控")
+        self.tree.set(item, "ctrl", "已注入" if injected else "未注入")
+        self.tree.item(item, tags=tag)
+        if agent and not self.tree.set(item, "name"):
+            self.tree.set(item, "name", agent.get("hostname", ""))
+
+    def _sync_online_agents(self):
+        """把当前在线受控端同步到表格：已有行刷新状态，缺失行补上。
+        用于扫描结束以及清空/重扫/软件重启后，避免实际仍连着的受控端显示“未部署”。"""
+        if not self.cb:
+            return
+        try:
+            agents = self.cb.agents()
+        except Exception:
+            agents = []
+        added = 0
+        for a in agents:
+            ip = a.get("ip") or ""
+            if not ip:
+                continue
+            item = self._tree_item_by_ip(ip)
+            if item is None:
+                is_local = ip in self._local_ips
+                values = (ip, a.get("hostname", ""), "", "",
+                          "本机" if is_local else "受控", "未部署")
+                tags = ("local",) if is_local else ("buddy",)
+                item = self._insert_host(values, tags, is_local)
+                added += 1
+            self._apply_online_row(item, ip, a)
+        if added:
+            self._refresh_count()
+        self._refresh_ctrl_status()
+        if hasattr(self, "ct_single"):
+            self._update_ctrl_cmd_mode()
+
     def _add_host(self, ip, name, port, rtt, cid):
         is_local = ip in self._local_ips
-        kind = "本机" if is_local else ("极域" if port else "普通")
-        values = (ip, name or "", port or "", ("%dms" % rtt) if rtt else "", kind, "未部署")
-        if is_local:
-            tags = ("local",)
-        elif port:
-            tags = ("jiyu",)
+        agent = self._agent_state_for(ip)
+        port_s = str(port) if port not in (None, "", 0, "0") else ""
+        kind = "本机" if is_local else ("受控" if agent is not None else
+                                       ("极域" if port_s else "普通"))
+        values = (ip, name or "", port_s, ("%dms" % rtt) if rtt else "", kind, "未部署")
+        item = self._tree_item_by_ip(ip)
+        if item is not None:
+            # 已有行（例如受控端先上报上线插过行）：只补齐扫描信息，保留在线状态，避免重复行
+            if name and not self.tree.set(item, "name"):
+                self.tree.set(item, "name", name)
+            if port_s:
+                self.tree.set(item, "port", port_s)
+            if rtt:
+                self.tree.set(item, "rtt", "%dms" % rtt)
+            self.tree.set(item, "kind", kind)
+            if agent is not None:
+                self._apply_online_row(item, ip, agent)
+            elif is_local:
+                self.tree.item(item, tags=("local",))
+            else:
+                self.tree.item(item, tags=("jiyu",) if port_s else ())
         else:
-            tags = ()
-        self._insert_host(values, tags, is_local)
+            if is_local:
+                tags = ("local",)
+            elif agent is not None:
+                tags = ("buddy",) if agent.get("hook_ok") else ("buddyidle",)
+            elif port_s:
+                tags = ("jiyu",)
+            else:
+                tags = ()
+            item = self._insert_host(values, tags, is_local)
+            if agent is not None:
+                self._apply_online_row(item, ip, agent)
         self._refresh_count()
+        if hasattr(self, "ct_single"):
+            self._update_ctrl_cmd_mode()
 
     def _clear(self):
         for item in self.tree.get_children():
             self.tree.delete(item)
         self._refresh_count()
+        if hasattr(self, "ct_single"):
+            self._update_ctrl_cmd_mode()
 
     def _select_all(self):
         self.tree.selection_set(self.tree.get_children())
@@ -1943,6 +2027,9 @@ class App(ctk.CTk):
             else:
                 tag = ("buddy",) if injected else ("buddyidle",)
             self.tree.item(item, tags=tag)
+        else:
+            # 行可能被“清空”删掉：按在线快照把行补回来
+            self._sync_online_agents()
         self.log("受控端状态 %s：%s" % (
             data.get("hostname") or ip,
             "已注入（反控制生效）" if injected else "未注入（已与极域分离，连接保持）"),
